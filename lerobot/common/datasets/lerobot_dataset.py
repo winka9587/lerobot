@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
+import copy
 import logging
 import shutil
 from pathlib import Path
@@ -364,6 +365,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         force_cache_sync: bool = False,
         download_videos: bool = True,
         video_backend: str | None = None,
+        gen_split: bool = True,
     ):
         """
         2 modes are available for instantiating this class, depending on 2 different use cases:
@@ -465,6 +467,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 True.
             video_backend (str | None, optional): Video backend to use for decoding videos. Defaults to torchcodec when available int the platform; otherwise, defaults to 'pyav'.
                 You can also use the 'pyav' decoder used by Torchvision, which used to be the default option, or 'video_reader' which is another decoder of Torchvision.
+            gen_split (bool, optional): If True, load parquet into memory (Hugging Face datasets may log "Generating
+                train split"). If False, parquet is not loaded: use when only building/uploading the dataset locally;
+                iteration (e.g. __getitem__, DataLoader) will raise. Use True when loading for training. Defaults to
+                True.
         """
         super().__init__()
         self.repo_id = repo_id
@@ -475,6 +481,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self.tolerance_s = tolerance_s
         self.revision = revision if revision else CODEBASE_VERSION
         self.video_backend = video_backend if video_backend else get_safe_default_codec()
+        self.gen_split = gen_split
         self.delta_indices = None
 
         # Unused attributes
@@ -491,24 +498,25 @@ class LeRobotDataset(torch.utils.data.Dataset):
             episodes_stats = [self.meta.episodes_stats[ep_idx] for ep_idx in self.episodes]
             self.stats = aggregate_stats(episodes_stats)
 
-        # Load actual data
+        # Load actual data (skip loading parquet when gen_split=False to avoid "Generating train split")
         try:
             if force_cache_sync:
                 raise FileNotFoundError
             assert all((self.root / fpath).is_file() for fpath in self.get_episodes_file_paths())
-            self.hf_dataset = self.load_hf_dataset()
+            self.hf_dataset = self.load_hf_dataset() if self.gen_split else None
         except (AssertionError, FileNotFoundError, NotADirectoryError):
             self.revision = get_safe_version(self.repo_id, self.revision)
             self.download_episodes(download_videos)
-            self.hf_dataset = self.load_hf_dataset()
+            self.hf_dataset = self.load_hf_dataset() if self.gen_split else None
 
         self.episode_data_index = get_episode_data_index(self.meta.episodes, self.episodes)
 
-        # Check timestamps
-        timestamps = torch.stack(self.hf_dataset["timestamp"]).numpy()
-        episode_indices = torch.stack(self.hf_dataset["episode_index"]).numpy()
-        ep_data_index_np = {k: t.numpy() for k, t in self.episode_data_index.items()}
-        check_timestamps_sync(timestamps, episode_indices, ep_data_index_np, self.fps, self.tolerance_s)
+        # Check timestamps (only when parquet was loaded)
+        if self.hf_dataset is not None:
+            timestamps = torch.stack(self.hf_dataset["timestamp"]).numpy()
+            episode_indices = torch.stack(self.hf_dataset["episode_index"]).numpy()
+            ep_data_index_np = {k: t.numpy() for k, t in self.episode_data_index.items()}
+            check_timestamps_sync(timestamps, episode_indices, ep_data_index_np, self.fps, self.tolerance_s)
 
         # Setup delta_indices
         if self.delta_timestamps is not None:
@@ -615,12 +623,16 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
     def load_hf_dataset(self) -> datasets.Dataset:
         """hf_dataset contains all the observations, states, actions, rewards, etc."""
+        load_kwargs: dict = {}
+        if self.gen_split:
+            load_kwargs["split"] = "train"
         if self.episodes is None:
             path = str(self.root / "data")
-            hf_dataset = load_dataset("parquet", data_dir=path, split="train")
+            ds = load_dataset("parquet", data_dir=path, **load_kwargs)
         else:
             files = [str(self.root / self.meta.get_data_file_path(ep_idx)) for ep_idx in self.episodes]
-            hf_dataset = load_dataset("parquet", data_files=files, split="train")
+            ds = load_dataset("parquet", data_files=files, **load_kwargs)
+        hf_dataset = ds["train"] if self.gen_split else next(iter(ds.values()))
 
         # TODO(aliberts): hf_dataset.set_format("torch")
         hf_dataset.set_transform(hf_transform_to_torch)
@@ -722,6 +734,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
         return self.num_frames
 
     def __getitem__(self, idx) -> dict:
+        if self.hf_dataset is None:
+            raise RuntimeError(
+                "Dataset not loaded for iteration (gen_split=False). "
+                "Use LeRobotDataset(..., gen_split=True) when loading for training or iteration."
+            )
         item = self.hf_dataset[idx]
         ep_idx = item["episode_index"].item()
 
@@ -842,7 +859,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 None.
         """
         if not episode_data:
-            episode_buffer = self.episode_buffer
+            # Use a copy so pops/modifications do not mutate self.episode_buffer (avoids KeyError in add_frame if save_episode fails before reset)
+            episode_buffer = copy.deepcopy(self.episode_buffer)
+        else:
+            episode_buffer = episode_data
 
         validate_episode_buffer(episode_buffer, self.meta.total_episodes, self.features)
 
@@ -911,11 +931,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
         episode_dict = {key: episode_buffer[key] for key in self.hf_features}
         ep_dataset = datasets.Dataset.from_dict(episode_dict, features=self.hf_features, split="train")
         ep_dataset = embed_images(ep_dataset)
-        self.hf_dataset = concatenate_datasets([self.hf_dataset, ep_dataset])
-        self.hf_dataset.set_transform(hf_transform_to_torch)
         ep_data_path = self.root / self.meta.get_data_file_path(ep_index=episode_index)
         ep_data_path.parent.mkdir(parents=True, exist_ok=True)
         ep_dataset.to_parquet(ep_data_path)
+        if self.hf_dataset is not None:
+            self.hf_dataset = concatenate_datasets([self.hf_dataset, ep_dataset])
+            self.hf_dataset.set_transform(hf_transform_to_torch)
 
     def clear_episode_buffer(self) -> None:
         episode_index = self.episode_buffer["episode_index"]
@@ -1049,6 +1070,7 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
         tolerances_s: dict | None = None,
         download_videos: bool = True,
         video_backend: str | None = None,
+        gen_split: bool = True,
     ):
         super().__init__()
         self.repo_ids = repo_ids
@@ -1066,6 +1088,7 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
                 tolerance_s=self.tolerances_s[repo_id],
                 download_videos=download_videos,
                 video_backend=video_backend,
+                gen_split=gen_split,
             )
             for repo_id in repo_ids
         ]
